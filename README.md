@@ -32,22 +32,22 @@ https://github.com/ClickHouse/examples.git
 
 Директория cluster_1S_2R: два контейнера для хранения одинаковых данных, три - для синхронизации.
 
-Используется один шард и две реплики. В конфигурационных файлах задан одинаковый номер шарда и разные номера реплик.
-cluster_1S_2R/fs/volumes/clickhouse-01/etc/clickhouse-server/config.d/config.xml:
+Используется один шард и две реплики. В конфигурационном файле cluster_1S_2R/fs/volumes/clickhouse-01/etc/clickhouse-server/config.d/config.xml:
 ```
-        <shard>01</shard>
-        <replica>01</replica>
-        <cluster>cluster_1S_2R</cluster>
+        <cluster_1S_2R>
+            <shard>
+                <internal_replication>true</internal_replication>
+                <replica>
+                    <host>clickhouse-01</host>
+                    <port>9000</port>
+                </replica>
+                <replica>
+                    <host>clickhouse-02</host>
+                    <port>9000</port>
+                </replica>
+            </shard>
+        </cluster_1S_2R>
 ```
-
-cluster_1S_2R/fs/volumes/clickhouse-02/etc/clickhouse-server/config.d/config.xml:
-```
-        <shard>01</shard>
-        <replica>02</replica>
-        <cluster>cluster_1S_2R</cluster>
-```
-
-### Демо
 
 Включение кластера, выключение контейнера
 
@@ -149,12 +149,111 @@ docker compose down -v --remove-orphans
 
 ## Система без репликации и с сегментированием (2S_1R)
 
+Используется один шард и две реплики. В конфигурационном файле cluster_2S_1R/fs/volumes/clickhouse-01/etc/clickhouse-server/config.d/config.xml:
+```
+        <cluster_2S_1R>
+            <shard>
+                <replica>
+                    <host>clickhouse-01</host>
+                    <port>9000</port>
+                </replica>
+            </shard>
+            <shard>
+                <replica>
+                    <host>clickhouse-02</host>
+                    <port>9000</port>
+                </replica>
+            </shard>
+        </cluster_2S_1R>
+```
+
+![2S_1R](docs/2s_1r.png)
 
 ```
 cd cluster_2S_1R
 docker compose up -d
 ```
 
+Проверка контейнеров и открытие clickhouse-client в одном из контейнеров для данных:
+```
+docker ps -a
+docker compose exec clickhouse-01 clickhouse-client
+```
+
+Внутри контейнера создание "реальных" таблиц с данными (events_local) и таблиц-маршрутизаторов (events):
+```
+CREATE TABLE shard_local ON CLUSTER cluster_2S_1R (
+    id UInt32, msg String
+) ENGINE = MergeTree ORDER BY id;
+
+CREATE TABLE shard_dist ON CLUSTER cluster_2S_1R AS shard_local
+ENGINE = Distributed('cluster_2S_1R', 'default', 'shard_local', id);
+
+INSERT INTO shard_dist VALUES (0, 'a'), (1, 'b'), (2, 'c'), (3, 'd');
+```
+
+В разных контейнерах разные данные (в локальных таблицах):
+```
+$ docker compose exec clickhouse-01 clickhouse-client --query "SELECT * FROM shard_local;"
+0	a
+2	c
+$ docker compose exec clickhouse-02 clickhouse-client --query "SELECT * FROM shard_local;"
+1	b
+3	d
+```
+
+В распределенной таблице - все данные, но разный порядок следования:
+```
+$ docker compose exec clickhouse-01 clickhouse-client --query "SELECT * FROM shard_dist;"
+0	a
+2	c
+1	b
+3	d
+$ docker compose exec clickhouse-02 clickhouse-client --query "SELECT * FROM shard_dist;"
+1	b
+3	d
+0	a
+2	c
+```
+
+Остановка второго контейнера:
+```
+docker stop clickhouse-02
+```
+
+Доступны только данные с работающего контейнера:
+```
+$ docker compose exec clickhouse-01 clickhouse-client --query "SELECT * FROM shard_dist;"
+0	a
+2	c
+Received exception from server (version 26.10.4):
+Code: 279. DB::Exception: Received from localhost:9000. DB::Exception: All connection tries failed. Log:
+```
+
+Добавление данных через работающий контейнер:
+```
+docker compose exec clickhouse-01 clickhouse-client --query "INSERT INTO shard_dist VALUES (4, 'e');"
+```
+
+Восстановление второго контейнера:
+```
+$ docker start clickhouse-02
+```
+
+Новые данные находятся на первом контейнере, но видны из второго через распределенную таблицу:
+```
+$ docker compose exec clickhouse-01 clickhouse-client --query "SELECT * FROM shard_local;"
+0	a
+2	c
+4	e
+
+$ docker compose exec clickhouse-02 clickhouse-client --query "SELECT * FROM shard_dist;"
+1	b
+3	d
+0	a
+2	c
+4	e
+```
 
 ## Система с репликацией и с сегментированием (2S_2R)
 
