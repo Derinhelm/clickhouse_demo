@@ -32,7 +32,7 @@ https://github.com/ClickHouse/examples.git
 
 Директория cluster_1S_2R: два контейнера для хранения одинаковых данных, три - для синхронизации.
 
-Используется один шард и две реплики. В конфигурационном файле cluster_1S_2R/fs/volumes/clickhouse-01/etc/clickhouse-server/config.d/config.xml:
+Используется один шард и две реплики  (отказоустойчивость, нет масштабируемости). В конфигурационном файле cluster_1S_2R/fs/volumes/clickhouse-01/etc/clickhouse-server/config.d/config.xml:
 ```
         <cluster_1S_2R>
             <shard>
@@ -49,10 +49,9 @@ https://github.com/ClickHouse/examples.git
         </cluster_1S_2R>
 ```
 
-Включение кластера, выключение контейнера
-
 ![1S_2R](docs/1s_2r.png)
 
+Включение кластера, выключение контейнера
 
 ```
 cd cluster_1S_2R
@@ -149,7 +148,7 @@ docker compose down -v --remove-orphans
 
 ## Система без репликации и с сегментированием (2S_1R)
 
-Используется один шард и две реплики. В конфигурационном файле cluster_2S_1R/fs/volumes/clickhouse-01/etc/clickhouse-server/config.d/config.xml:
+Используется два шарда и одна реплика (масштабируемость, нет отказоустойчивости). В конфигурационном файле cluster_2S_1R/fs/volumes/clickhouse-01/etc/clickhouse-server/config.d/config.xml:
 ```
         <cluster_2S_1R>
             <shard>
@@ -180,7 +179,7 @@ docker ps -a
 docker compose exec clickhouse-01 clickhouse-client
 ```
 
-Внутри контейнера создание "реальных" таблиц с данными (events_local) и таблиц-маршрутизаторов (events):
+Внутри контейнера создание "реальных" таблиц с данными (shard_local) и таблиц-маршрутизаторов (shard_dist):
 ```
 CREATE TABLE shard_local ON CLUSTER cluster_2S_1R (
     id UInt32, msg String
@@ -255,10 +254,107 @@ $ docker compose exec clickhouse-02 clickhouse-client --query "SELECT * FROM sha
 4	e
 ```
 
+Выключение кластера:
+```
+docker compose down -v --remove-orphans
+```
+
 ## Система с репликацией и с сегментированием (2S_2R)
 
 
+Используется 4 контейнера: два шарда и две реплики (масштабируемость, отказоустойчивость). В конфигурационном файле cluster_2S_2R/fs/volumes/clickhouse-01/etc/clickhouse-server/config.d/config.xml:
+```
+        <cluster_2S_2R>
+            <shard>
+                <internal_replication>true</internal_replication>
+                <replica>
+                    <host>clickhouse-01</host>
+                    <port>9000</port>
+                </replica>
+                <replica>
+                    <host>clickhouse-03</host>
+                    <port>9000</port>
+                </replica>
+            </shard>
+            <shard>
+                <internal_replication>true</internal_replication>
+                <replica>
+                    <host>clickhouse-02</host>
+                    <port>9000</port>
+                </replica>
+                <replica>
+                    <host>clickhouse-04</host>
+                    <port>9000</port>
+                </replica>
+            </shard>
+        </cluster_2S_2R>
+```
 
+![2S_2R](docs/2s_2r.png)
+
+```
+cd cluster_2S_2R
+docker compose up -d
+```
+
+Проверка контейнеров и открытие clickhouse-client в одном из контейнеров для данных (подождать несколько минут):
+```
+docker ps -a
+docker compose exec clickhouse-01 clickhouse-client
+```
+
+
+```
+CREATE TABLE events_local ON CLUSTER cluster_2S_2R (
+    id UInt32, msg String
+) ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/{uuid}', '{replica}')
+ORDER BY id;
+
+CREATE TABLE events ON CLUSTER cluster_2S_2R AS events_local
+ENGINE = Distributed('cluster_2S_2R', 'default', 'events_local', id);
+
+INSERT INTO events SETTINGS distributed_foreground_insert = 1
+VALUES (0, 'a'), (1, 'b'), (2, 'c'), (3, 'd');
+```
+
+В локальных таблицах одинаковые данные в парах контейнеров clickhouse-01 и clickhouse-03, clickhouse-02 и clickhouse-04:
+```
+$ docker compose exec clickhouse-01 clickhouse-client --query "SELECT * FROM events_local;"
+0	a
+2	c
+$ docker compose exec clickhouse-02 clickhouse-client --query "SELECT * FROM events_local;"
+1	b
+3	d
+$ docker compose exec clickhouse-03 clickhouse-client --query "SELECT * FROM events_local;"
+0	a
+2	c
+$ docker compose exec clickhouse-04 clickhouse-client --query "SELECT * FROM events_local;"
+1	b
+3	d
+$ docker compose exec clickhouse-04 clickhouse-client --query "SELECT * FROM events;"
+1	b
+3	d
+0	a
+2	c
+```
+Выключение контейнера clickhouse-02:
+```
+docker stop clickhouse-02
+```
+
+Доступны все данные:
+```
+$ docker compose exec clickhouse-03 clickhouse-client --query "SELECT * FROM events;"
+0	a
+2	c
+1	b
+3	d
+$ docker compose exec clickhouse-04 clickhouse-client --query "SELECT * FROM events;"
+1	b
+3	d
+0	a
+2	c
+```
 
 
 
